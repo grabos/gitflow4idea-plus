@@ -1,0 +1,6 @@
+<!-- Loaded only when the com.intellij.tasks plugin ("Task Management" / "Issue Trackers") is installed. -->
+<idea-plugin>
+    <extensions defaultExtensionNs="com.intellij">
+        <tasks.dialogPanelProvider implementation="gitflow.ui.GitflowTaskDialogPanelProvider"/>
+    </extensions>
+</idea-plugin>
