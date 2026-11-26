@@ -1,7 +1,10 @@
 package gitflow;
 
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.project.Project;
@@ -13,7 +16,6 @@ import git4idea.repo.GitRepository;
 import gitflow.ui.NotifyUtil;
 import org.jetbrains.annotations.NotNull;
 
-import java.util.HashMap;
 import java.util.Map;
 
 /**
@@ -41,37 +43,64 @@ public class GitflowConfigUtil {
     public static final String BRANCH_BUGFIX_PREFIX = "gitflow.branch.bugfix.prefix";
     public static final String BRANCH_SUPPORT_PREFIX = "gitflow.branch.support.prefix";
 
-    private static  Map<Project, Map<String, GitflowConfigUtil>> gitflowConfigUtilMap = new HashMap<Project, Map<String, GitflowConfigUtil>>();
+    /** Max time the EDT may wait for git config reads before keeping the previous values. */
+    private static final long EDT_READ_TIMEOUT_SECONDS = 3;
+
+    private static final Map<Project, Map<String, GitflowConfigUtil>> gitflowConfigUtilMap = new ConcurrentHashMap<>();
 
     Project project;
     GitRepository repo;
-    public String masterBranch;
-    public String developBranch;
-    public String featurePrefix;
-    public String releasePrefix;
-    public String hotfixPrefix;
-    public String bugfixPrefix;
-    public String supportPrefix;
-    public String versiontagPrefix;
+    public volatile String masterBranch;
+    public volatile String developBranch;
+    public volatile String featurePrefix;
+    public volatile String releasePrefix;
+    public volatile String hotfixPrefix;
+    public volatile String bugfixPrefix;
+    public volatile String supportPrefix;
+    public volatile String versiontagPrefix;
 
+    /**
+     * Only the map bookkeeping is synchronized. The config is read (git commands) outside the lock: holding
+     * the lock while git waits for the EDT, with the EDT blocked on this lock, would deadlock again.
+     */
     public static GitflowConfigUtil getInstance(@NotNull Project project_, @NotNull GitRepository repo_)
     {
-        GitflowConfigUtil instance;
-        if (gitflowConfigUtilMap.containsKey(project_) && gitflowConfigUtilMap.get(project_).containsKey(repo_.getPresentableUrl())) {
-            instance = gitflowConfigUtilMap.get(project_).get(repo_.getPresentableUrl());
-        } else {
-            Map<String, GitflowConfigUtil> innerMap = new HashMap<String, GitflowConfigUtil>();
-            instance = new GitflowConfigUtil(project_, repo_);
+        String repoKey = repo_.getPresentableUrl();
 
-            gitflowConfigUtilMap.put(project_, innerMap);
-            innerMap.put(repo_.getPresentableUrl(), instance);
+        GitflowConfigUtil instance = getCached(project_, repoKey);
+        if (instance != null) {
+            return instance;
+        }
 
+        // reads the config - outside the lock
+        GitflowConfigUtil created = new GitflowConfigUtil(project_, repo_);
+        return putIfAbsent(project_, repo_, repoKey, created);
+    }
+
+    private static synchronized GitflowConfigUtil getCached(@NotNull Project project_, @NotNull String repoKey) {
+        Map<String, GitflowConfigUtil> innerMap = gitflowConfigUtilMap.get(project_);
+        return innerMap != null ? innerMap.get(repoKey) : null;
+    }
+
+    private static synchronized GitflowConfigUtil putIfAbsent(@NotNull Project project_, @NotNull GitRepository repo_,
+                                                              @NotNull String repoKey, @NotNull GitflowConfigUtil created) {
+        Map<String, GitflowConfigUtil> innerMap = gitflowConfigUtilMap.get(project_);
+        if (innerMap == null) {
+            Map<String, GitflowConfigUtil> newInnerMap = new ConcurrentHashMap<>();
+            innerMap = newInnerMap;
+            gitflowConfigUtilMap.put(project_, newInnerMap);
             //cleanup
-            Disposer.register(repo_, () -> innerMap.remove(repo_));
             Disposer.register(project_, () -> gitflowConfigUtilMap.remove(project_));
         }
 
-        return instance;
+        GitflowConfigUtil existing = innerMap.putIfAbsent(repoKey, created);
+        if (existing != null) {
+            return existing; // another thread won the race
+        }
+        //cleanup
+        Map<String, GitflowConfigUtil> finalInnerMap = innerMap;
+        Disposer.register(repo_, () -> finalInnerMap.remove(repoKey));
+        return created;
     }
 
     GitflowConfigUtil(Project project_, GitRepository repo_){
@@ -86,7 +115,7 @@ public class GitflowConfigUtil {
      * Looks for branches with type=base in git config.
      * Uses the parent field to distinguish: production (no parent) vs develop (has parent).
      */
-    private void detectGitflowNextBranches() {
+    private String[] detectGitflowNextBranches() {
         VirtualFile root = repo.getRoot();
 
         try {
@@ -122,69 +151,93 @@ public class GitflowConfigUtil {
                 }
             }
 
-            // Set the values
-            masterBranch = productionCandidate;
-            developBranch = developCandidate;
+            return new String[]{productionCandidate, developCandidate};
 
         } catch (Exception e) {
             // On error, mark as not initialized
-            masterBranch = null;
-            developBranch = null;
+            return new String[]{null, null};
         }
     }
 
+    /**
+     * Re-reads the gitflow configuration of the repository.
+     * <p>
+     * Off the EDT the config is read directly. On the EDT the read is delegated to a pooled thread and
+     * awaited with a timeout: git commands may need a read action / write-intent lock held by the EDT
+     * (e.g. Python's PyVirtualEnvVcsCustomizer), so an unbounded wait would deadlock the IDE. On timeout
+     * the previous values are kept (the background read still updates them once it finishes).
+     */
     public void update(){
-        VirtualFile root = repo.getRoot();
+        if (!ApplicationManager.getApplication().isDispatchThread()) {
+            readConfig();
+            return;
+        }
 
-        try{
-            Future<?> f = ApplicationManager.getApplication().executeOnPooledThread(() -> {
-                try {
-                    // Try to detect git-flow-next branches first
-                    detectGitflowNextBranches();
-
-                    // If detection didn't find branches, try old AVH format
-                    if (masterBranch == null || developBranch == null) {
-                        masterBranch = GitConfigUtil.getValue(project, root, BRANCH_MASTER);
-                        developBranch = GitConfigUtil.getValue(project, root, BRANCH_DEVELOP);
-                    }
-
-                    // Prefixes: try old format first, then new format
-                    featurePrefix = GitConfigUtil.getValue(project, root, PREFIX_FEATURE);
-                    if (featurePrefix == null) {
-                        featurePrefix = GitConfigUtil.getValue(project, root, BRANCH_FEATURE_PREFIX);
-                    }
-
-                    releasePrefix = GitConfigUtil.getValue(project, root, PREFIX_RELEASE);
-                    if (releasePrefix == null) {
-                        releasePrefix = GitConfigUtil.getValue(project, root, BRANCH_RELEASE_PREFIX);
-                    }
-
-                    hotfixPrefix = GitConfigUtil.getValue(project, root, PREFIX_HOTFIX);
-                    if (hotfixPrefix == null) {
-                        hotfixPrefix = GitConfigUtil.getValue(project, root, BRANCH_HOTFIX_PREFIX);
-                    }
-
-                    bugfixPrefix = GitConfigUtil.getValue(project, root, PREFIX_BUGFIX);
-                    if (bugfixPrefix == null) {
-                        bugfixPrefix = GitConfigUtil.getValue(project, root, BRANCH_BUGFIX_PREFIX);
-                    }
-
-                    supportPrefix = GitConfigUtil.getValue(project, root, PREFIX_SUPPORT);
-                    if (supportPrefix == null) {
-                        supportPrefix = GitConfigUtil.getValue(project, root, BRANCH_SUPPORT_PREFIX);
-                    }
-
-                    versiontagPrefix = GitConfigUtil.getValue(project, root, PREFIX_VERSIONTAG);
-                } catch (VcsException e) {
-                    NotifyUtil.notifyError(project, "Config error", e);
-                }
-            });
-            f.get();
-
-        }  catch (InterruptedException e) {
-            e.printStackTrace();
+        Future<?> f = ApplicationManager.getApplication().executeOnPooledThread(this::readConfig);
+        try {
+            f.get(EDT_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            // keep the previous values; the pooled read keeps running and updates them when done
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         } catch (ExecutionException e) {
             e.printStackTrace();
+        }
+    }
+
+    private void readConfig() {
+        VirtualFile root = repo.getRoot();
+
+        try {
+            // Try to detect git-flow-next branches first
+            String[] gitflowNextBranches = detectGitflowNextBranches();
+            String master = gitflowNextBranches[0];
+            String develop = gitflowNextBranches[1];
+
+            // If detection didn't find branches, try old AVH format
+            if (master == null || develop == null) {
+                master = GitConfigUtil.getValue(project, root, BRANCH_MASTER);
+                develop = GitConfigUtil.getValue(project, root, BRANCH_DEVELOP);
+            }
+
+            // Prefixes: try old format first, then new format
+            String feature = GitConfigUtil.getValue(project, root, PREFIX_FEATURE);
+            if (feature == null) {
+                feature = GitConfigUtil.getValue(project, root, BRANCH_FEATURE_PREFIX);
+            }
+
+            String release = GitConfigUtil.getValue(project, root, PREFIX_RELEASE);
+            if (release == null) {
+                release = GitConfigUtil.getValue(project, root, BRANCH_RELEASE_PREFIX);
+            }
+
+            String hotfix = GitConfigUtil.getValue(project, root, PREFIX_HOTFIX);
+            if (hotfix == null) {
+                hotfix = GitConfigUtil.getValue(project, root, BRANCH_HOTFIX_PREFIX);
+            }
+
+            String bugfix = GitConfigUtil.getValue(project, root, PREFIX_BUGFIX);
+            if (bugfix == null) {
+                bugfix = GitConfigUtil.getValue(project, root, BRANCH_BUGFIX_PREFIX);
+            }
+
+            String support = GitConfigUtil.getValue(project, root, PREFIX_SUPPORT);
+            if (support == null) {
+                support = GitConfigUtil.getValue(project, root, BRANCH_SUPPORT_PREFIX);
+            }
+
+            String versiontag = GitConfigUtil.getValue(project, root, PREFIX_VERSIONTAG);
+
+            masterBranch = master;
+            developBranch = develop;
+            featurePrefix = feature;
+            releasePrefix = release;
+            hotfixPrefix = hotfix;
+            bugfixPrefix = bugfix;
+            supportPrefix = support;
+            versiontagPrefix = versiontag;
+        } catch (VcsException e) {
+            NotifyUtil.notifyError(project, "Config error", e);
         }
     }
 

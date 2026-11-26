@@ -9,7 +9,7 @@ repositories {
 }
 
 group = "gitflow4idea-plus"
-version = "0.8.1-beta.2"
+version = "0.8.1-beta.2.1"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_17
@@ -36,6 +36,13 @@ tasks {
         version.set("${project.version}")
         sinceBuild.set("231.8109.175")
         changeNotes.set("""
+            <H2>Changelog for 0.8.1-beta.2.1</H2>
+            <ul>
+              <li>Fix IDE freeze (EDT deadlock) when the status bar widget refreshed gitflow config on repository changes</li>
+              <li>Refresh the status bar widget on a background thread and coalesce bursts of repository events</li>
+              <li>Make gitflow config and branch caches thread-safe; keep per-repo config cache for multi-repo projects</li>
+            </ul>
+
             <H2>Changelog for 0.8.1-beta.2</H2>
             <ul>
               <li>Support git-flow-next implementation #45</li>

@@ -20,6 +20,8 @@ import com.intellij.ide.DataManager;
 import com.intellij.openapi.actionSystem.DataContext;
 import com.intellij.openapi.actionSystem.impl.SimpleDataContext;
 import com.intellij.openapi.application.ApplicationManager;
+import com.intellij.openapi.diagnostic.Logger;
+import com.intellij.openapi.progress.ProcessCanceledException;
 import com.intellij.openapi.fileEditor.FileEditorManager;
 import com.intellij.openapi.fileEditor.FileEditorManagerEvent;
 import com.intellij.openapi.project.Project;
@@ -47,6 +49,7 @@ import org.jetbrains.annotations.Nullable;
 
 import java.awt.*;
 import java.awt.event.MouseEvent;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.swing.JFrame;
 
@@ -63,10 +66,17 @@ import git4idea.GitVcs;
  * @author Kirill Likhodedov, Opher Vishnia, Alexander von Bremen-Kühne
  */
 public class GitflowWidget extends GitBranchWidget implements GitRepositoryChangeListener, StatusBarWidget.TextPresentation {
+    private static final Logger LOG = Logger.getInstance(GitflowWidget.class);
+
     private volatile String myText = "";
     private volatile String myTooltip = "";
 
+    // accessed on the EDT only
     private GitflowPopupGroup popupGroup;
+
+    // coalesce bursts of repository change events into a single background refresh
+    private final AtomicBoolean updateRunning = new AtomicBoolean(false);
+    private final AtomicBoolean updateRequested = new AtomicBoolean(false);
 
     public GitflowWidget(@NotNull Project project) {
         super(project);
@@ -132,7 +142,12 @@ public class GitflowWidget extends GitBranchWidget implements GitRepositoryChang
             return null;
         }
 
-        return new PopupFactoryImpl.ActionGroupPopup("Gitflow Actions", popupGroup.getActionGroup(), dataContext, false, false, false, true, null, -1,
+        GitflowPopupGroup group = popupGroup;
+        if (group == null) {
+            return null;
+        }
+
+        return new PopupFactoryImpl.ActionGroupPopup("Gitflow Actions", group.getActionGroup(), dataContext, false, false, false, true, null, -1,
                 null, null);
     }
 
@@ -182,26 +197,62 @@ public class GitflowWidget extends GitBranchWidget implements GitRepositoryChang
 
     }
 
+    /**
+     * Refreshes the gitflow branch utils (runs git commands) on a pooled thread, then updates the UI on the EDT.
+     * Running git on the EDT can deadlock the IDE (e.g. a VCS customizer in the git process handler waiting for
+     * a read action while the EDT holds the write-intent lock), so it must never happen here.
+     * Calls made while a refresh is in progress are coalesced into one additional refresh.
+     */
     public void updateAsync() {
-        ApplicationManager.getApplication().invokeLater(new Runnable() {
-            @Override
-            public void run() {
-                update();
-
-                if (myStatusBar != null){
-                    myStatusBar.updateWidget(ID());
-                }
-            }
-        });
+        updateRequested.set(true);
+        if (!updateRunning.compareAndSet(false, true)) {
+            return; // the running refresh will pick up the request
+        }
+        ApplicationManager.getApplication().executeOnPooledThread(this::runPendingUpdates);
     }
 
-    private void update() {
+    private void runPendingUpdates() {
+        Project project = getProject();
+        try {
+            while (updateRequested.getAndSet(false)) {
+                if (project.isDisposed()) {
+                    return;
+                }
+                try {
+                    //repopulate the branchUtil
+                    GitflowBranchUtilManager.update(project);
+                } catch (ProcessCanceledException e) {
+                    return;
+                } catch (RuntimeException e) {
+                    LOG.warn("Failed to refresh gitflow state", e);
+                }
+            }
+
+            if (project.isDisposed()) {
+                return;
+            }
+            ApplicationManager.getApplication().invokeLater(() -> {
+                updateUi();
+                if (myStatusBar != null) {
+                    myStatusBar.updateWidget(ID());
+                }
+            }, project.getDisposed());
+        } finally {
+            updateRunning.set(false);
+            // a request may have arrived between the last loop check and resetting updateRunning
+            if (updateRequested.get() && !project.isDisposed()) {
+                updateAsync();
+            }
+        }
+    }
+
+    /**
+     * Updates text, tooltip and popup group from the already computed state. Does not run git. EDT only.
+     */
+    private void updateUi() {
         Project project = getProject();
 
-        //repopulate the branchUtil
-        GitflowBranchUtilManager.update(project);
-
-        if (project == null) {
+        if (project == null || project.isDisposed()) {
             emptyTextAndTooltip();
             return;
         }
@@ -217,9 +268,10 @@ public class GitflowWidget extends GitBranchWidget implements GitRepositoryChang
         popupGroup = new GitflowPopupGroup(project, false);
 
         GitflowBranchUtil gitflowBranchUtil = GitflowBranchUtilManager.getBranchUtil(repo);
-        boolean hasGitflow = gitflowBranchUtil.hasGitflow();
-
-        myText = hasGitflow ? "Gitflow" : "No Gitflow";
+        if (gitflowBranchUtil != null) {
+            myText = gitflowBranchUtil.hasGitflow() ? "Gitflow" : "No Gitflow";
+        }
+        // else: the background refresh hasn't finished yet - keep the previous text
         myTooltip = getDisplayableBranchTooltip(repo);
     }
 
@@ -270,7 +322,8 @@ public class GitflowWidget extends GitBranchWidget implements GitRepositoryChang
      * @param frame The frame that will be used for display
      */
     public void showPopupInCenterOf(@NotNull JFrame frame) {
-        update();
+        updateUi();
+        updateAsync();
         ListPopup popupStep = getPopupStep();
         if (popupStep != null)
             popupStep.showInCenterOf(frame);
