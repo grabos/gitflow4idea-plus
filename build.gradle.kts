@@ -1,11 +1,14 @@
 plugins {
     id("java")
-    id("org.jetbrains.intellij") version "1.14.2"
+    id("org.jetbrains.intellij.platform") version "2.20.1"
 }
 
 repositories {
     mavenLocal()
     mavenCentral()
+    intellijPlatform {
+        defaultRepositories()
+    }
 }
 
 group = "gitflow4idea-plus"
@@ -16,26 +19,38 @@ java {
     targetCompatibility = JavaVersion.VERSION_17
 }
 
+// Compile for Java 17 with whatever JDK runs Gradle (17+, e.g. the JBR bundled with Android Studio),
+// so no separate JDK 17 toolchain has to be installed.
+tasks.withType<JavaCompile>().configureEach {
+    options.release.set(17)
+}
+
 dependencies {
     testImplementation("junit:junit:4.13.2")
+
+    intellijPlatform {
+        intellijIdeaCommunity("2023.1")
+        bundledPlugins("Git4Idea", "com.intellij.tasks")
+    }
 }
 
-intellij {
-    version.set("2023.1")
-    plugins.set(listOf("Git4Idea", "tasks"))
-    updateSinceUntilBuild.set(false)
-}
+intellijPlatform {
+    // IntelliJ Platform Gradle Plugin 2.x can build searchable options only for IDE 2023.3+,
+    // and the plugin targets 2023.1. Settings search still finds the Gitflow page by name.
+    buildSearchableOptions = false
 
-tasks {
-    patchPluginXml {
-        pluginId.set("Gitflow-Fix")
-        pluginDescription.set("""
+    pluginConfiguration {
+        id = "Gitflow-Fix"
+        version = project.version.toString()
+        description = """
             <H2>Git Flow Integration for Intellij</H2>
             An intelliJ plugin providing a UI layer for git-flow, which in itself is a collection of Git extensions to provide high-level repository operations for Vincent <a href="https://nvie.com/posts/a-successful-git-branching-model/">Driessen's branching model</a>
-        """)
-        version.set("${project.version}")
-        sinceBuild.set("231.8109.175")
-        changeNotes.set("""
+        """
+        ideaVersion {
+            sinceBuild = "231.8109.175"
+            untilBuild = provider { null }
+        }
+        changeNotes = """
             <H2>Changelog for 0.8.1-beta.2.1</H2>
             <ul>
               <li>Fix IDE freeze (EDT deadlock) when the status bar widget refreshed gitflow config on repository changes</li>
@@ -153,6 +168,6 @@ tasks {
             </ul>
         
             <p>Note - if you see 'no gitflow' in the status bar you will need to re-init using <code>git flow init -f</code></p>
-        """)
+        """
     }
 }
